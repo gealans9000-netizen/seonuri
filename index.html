@@ -795,6 +795,7 @@ tr:hover td{background:var(--bg)}
         </div>
       </div>
       <div style="display:flex;gap:6px">
+        <button class="rtbtn xl" onclick="auditExcel()">📥 엑셀 제출자료</button>
         <button class="rtbtn pr" onclick="auditPrint()">🖨 인쇄</button>
         <button class="rtbtn cl" onclick="closeAudit()">✕ 닫기</button>
       </div>
@@ -2294,8 +2295,15 @@ function parseRefundRows(text){
     if(String(r[C.type]||'').replace(/\s/g,'')!=='순헌금') return;     // 순헌금 입금 행만
     var done=String(r[C.done]||'').trim();
     if(done.replace(/\s/g,'')==='적용제외') return;                    // 적용제외(6/10 이전) 제외
-    var refund=rnum(r[C.refund]); if(refund<=0) return;                // 40% 환급 대상만
     var amount=rnum(r[C.income]);                                      // 원금 입금액
+    var _dstr=String(r[C.date]||'').trim();
+    var refund=rnum(r[C.refund]);                                      // M열(40%) — 있으면 그대로
+    if(refund<=0){                                                     // M 미입력 → 2026-06-10 이후면 자동 40%
+      var _d10=_dstr.slice(0,10);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(_d10) || _d10 < '2026-06-10') return;
+      if(amount<=0) return;
+      refund=Math.round(amount*0.4);
+    }
     var month=parseInt(String(r[C.month]||'').replace(/[^0-9]/g,''),10);
     if(!month){ var mm=String(r[C.date]||'').match(/\d{4}-(\d{2})-/); if(mm)month=parseInt(mm[1],10); }
     var week=parseInt(String(r[C.week]||'').replace(/[^0-9]/g,''),10)||1;
@@ -2972,8 +2980,8 @@ function auditSignTable(){
     +['회계','총무','대표장로','담당목사'].map(function(x){return '<td class="ad-sign-h">'+x+'</td>';}).join('')
     +'</tr><tr>'+['','','',''].map(function(){return '<td class="ad-sign-b"></td>';}).join('')+'</tr></table>';
 }
-/* ── 재정 결산서 (연간) ── */
-function buildSettlement(d, yr){
+/* ── 재정 결산서 데이터 (화면·엑셀 공용) ── */
+function auditSettleData(d){
   var carry=d.janCarryover||0, sunTotal=0;
   var incOrder=[], incMap={}, expOrder=[], expMap={};
   d.months.forEach(function(mo){
@@ -2992,10 +3000,17 @@ function buildSettlement(d, yr){
   var incTotal=carry+incTx;
   var carryNext=incTotal-expTotal;
   var bankBal=(s.lastBalance>0)?s.lastBalance:((s.calcBalance!=null)?s.calcBalance:carryNext);
-
   var incRows=[['전기 이월금',carry],['순헌금 (다락방)',sunTotal]];
   incOrder.forEach(function(k){ incRows.push([k, incMap[k]]); });
   var expRows=[]; expOrder.forEach(function(k){ expRows.push([k, expMap[k]]); });
+  return {carry:carry, sunTotal:sunTotal, incRows:incRows, expRows:expRows,
+    incTotal:incTotal, expTotal:expTotal, carryNext:carryNext, bankBal:bankBal};
+}
+/* ── 재정 결산서 (연간) ── */
+function buildSettlement(d, yr){
+  var A=auditSettleData(d);
+  var carry=A.carry, incRows=A.incRows, expRows=A.expRows;
+  var incTotal=A.incTotal, expTotal=A.expTotal, carryNext=A.carryNext, bankBal=A.bankBal;
   var maxR=Math.max(incRows.length, expRows.length, 4);
 
   var h='<div class="ad-doc">';
@@ -3060,6 +3075,282 @@ function buildOfferStatus(d, yr){
   h+='<td class="ad-r ad-sumcol">'+auditFmt(grand)+'</td></tr>';
   h+='</tbody></table></div></div>';
   return h;
+}
+/* ── 순헌금 현황 데이터 (화면·엑셀 공용) ── */
+function auditOfferData(d){
+  var DG=['자비','양선','충성','온유'];
+  var m=collectSun(d), groups=[], colTot=new Array(12).fill(0), grand=0;
+  DG.forEach(function(g){
+    var keys=Object.keys(m).filter(function(k){ return m[k].g===g; });
+    keys.sort(function(a,b){var ia=SUN.indexOf(m[a].s),ib=SUN.indexOf(m[b].s);if(ia<0)ia=99;if(ib<0)ib=99;return ia-ib;});
+    var rows=keys.map(function(k){
+      var r=m[k];
+      for(var i=0;i<12;i++) colTot[i]+=r.months[i];
+      grand+=r.total;
+      return {s:r.s, months:r.months.slice(), total:r.total};
+    });
+    groups.push({g:g, rows:rows});
+  });
+  return {groups:groups, colTot:colTot, grand:grand};
+}
+/* ═══════════════════════════════════════════════════════════
+   감사자료 엑셀 (감사위원회 제출 양식 5시트)
+   1~2 시트: 앱 데이터 자동 작성 / 3~5 시트: 작성용 양식
+═══════════════════════════════════════════════════════════ */
+var AX_TH={style:'thin',color:{rgb:'8EA9C1'}};
+var AX_BD={top:AX_TH,bottom:AX_TH,left:AX_TH,right:AX_TH};
+function axlCell(ws,r,c){ var a=XLSX.utils.encode_cell({r:r,c:c}); if(!ws[a]) ws[a]={t:'s',v:''}; return ws[a]; }
+function axlStyle(ws,r1,c1,r2,c2,s,z){
+  for(var r=r1;r<=r2;r++) for(var c=c1;c<=c2;c++){
+    var cell=axlCell(ws,r,c);
+    cell.s=Object.assign({},cell.s||{},s||{});
+    if(z) cell.z=z;
+  }
+}
+function axlMerge(ws,r1,c1,r2,c2){ (ws['!merges']=ws['!merges']||[]).push({s:{r:r1,c:c1},e:{r:r2,c:c2}}); }
+function axlMake(aoa,nCols){
+  var ws=XLSX.utils.aoa_to_sheet(aoa);
+  ws['!ref']=XLSX.utils.encode_range({s:{r:0,c:0},e:{r:Math.max(aoa.length,1)-1,c:nCols-1}});
+  return ws;
+}
+function axlCols(ws,widths){ ws['!cols']=widths.map(function(w){return {wch:w};}); }
+/* 결재란(회계·총무·대표장로·담당목사) — 오른쪽 끝 4칸 */
+function axlSign(ws,nCols,labels){
+  var c0=nCols-labels.length;
+  labels.forEach(function(t,i){ var cell=axlCell(ws,0,c0+i); cell.v=t; cell.t='s'; });
+  axlStyle(ws,0,c0,0,nCols-1,{font:{sz:9,bold:true},alignment:{horizontal:'center',vertical:'center'},border:AX_BD,fill:{fgColor:{rgb:'EEF2F7'}}});
+  axlStyle(ws,1,c0,1,nCols-1,{border:AX_BD});
+}
+function auditExcel(){
+  if(typeof XLSX==='undefined'){ alert('엑셀 라이브러리를 불러오지 못했습니다. 새로고침 후 다시 시도해 주세요.'); return; }
+  var yr=document.getElementById('auditYr').value, d=D[yr];
+  if(!d){ alert(yr+'년 데이터를 먼저 불러와 주세요.'); return; }
+  var NUM='#,##0';
+  var TITLE={font:{sz:14,bold:true},alignment:{horizontal:'center',vertical:'center'}};
+  var HEAD={font:{sz:10,bold:true},alignment:{horizontal:'center',vertical:'center',wrapText:true},border:AX_BD,fill:{fgColor:{rgb:'EEF2F7'}}};
+  var CELL={font:{sz:10},alignment:{vertical:'center'},border:AX_BD};
+  var RIGHT={font:{sz:10},alignment:{horizontal:'right',vertical:'center'},border:AX_BD};
+  var TOT={font:{sz:10,bold:true},alignment:{horizontal:'right',vertical:'center'},border:AX_BD,fill:{fgColor:{rgb:'FFF4E0'}}};
+  var TOTL={font:{sz:10,bold:true},alignment:{horizontal:'center',vertical:'center'},border:AX_BD,fill:{fgColor:{rgb:'FFF4E0'}}};
+  var NOTE={font:{sz:9,color:{rgb:'555555'}},alignment:{vertical:'center',wrapText:true}};
+  var wb=XLSX.utils.book_new();
+
+  /* ───── 시트1: 공동체 재정 결산서 ───── */
+  (function(){
+    var A=auditSettleData(d), N=6;
+    var inc=A.incRows, exp=A.expRows, n=Math.max(inc.length, exp.length, 8);
+    var aoa=[
+      ['','','회계','총무','대표장로','담당목사'],
+      ['','','','','',''],
+      ['','','','','',''],
+      ['( 서누리 ) 공동체 '+yr+'년 전체 결산서','','','','',''],
+      ['','( '+yr+'. 1. 1. ~ '+yr+'. 12. 31. )','','','','(단위 : 원)'],
+      ['수입','','지출','','',''],
+      ['적요','금액','적요','','금액','']
+    ];
+    for(var i=0;i<n;i++){
+      var ir=inc[i], er=exp[i];
+      aoa.push([ ir?ir[0]:'', ir?ir[1]:'', er?er[0]:'', '', er?er[1]:'', '' ]);
+    }
+    var rTot=aoa.length;  aoa.push(['수입 합계', A.incTotal, '지출 합계', '', A.expTotal, '']);
+    var rCar=aoa.length;  aoa.push(['차기 이월금 (수입 합계 − 지출 합계)','','','', A.carryNext, '']);
+    var rBnk=aoa.length;  aoa.push(['[참고] 통장 잔액','','','', A.bankBal, '']);
+    var rNot=aoa.length;  aoa.push(['* 전기 이월금과 차기 이월금은 통장 잔액과 일치되어야 합니다. (통장 사본 첨부)','','','','','']);
+    var ws=axlMake(aoa,N);
+    axlCols(ws,[24,16,13,13,10,10]);
+    ws['!rows']=[{hpt:16},{hpt:34}];
+    axlSign(ws,N,['회계','총무','대표장로','담당목사']);
+    axlMerge(ws,3,0,3,5); axlStyle(ws,3,0,3,5,TITLE);
+    axlMerge(ws,4,1,4,3);
+    axlStyle(ws,4,1,4,3,{font:{sz:10},alignment:{horizontal:'center'}});
+    axlStyle(ws,4,5,4,5,{font:{sz:9},alignment:{horizontal:'right'}});
+    axlMerge(ws,5,0,5,1); axlMerge(ws,5,2,5,5);
+    axlStyle(ws,5,0,5,1,Object.assign({},HEAD,{fill:{fgColor:{rgb:'E3F0E6'}}}));
+    axlStyle(ws,5,2,5,5,Object.assign({},HEAD,{fill:{fgColor:{rgb:'FBE7E7'}}}));
+    axlMerge(ws,6,2,6,3); axlMerge(ws,6,4,6,5); axlStyle(ws,6,0,6,5,HEAD);
+    for(var r=7;r<=rTot;r++){
+      axlMerge(ws,r,2,r,3); axlMerge(ws,r,4,r,5);
+      var isT=(r===rTot);
+      axlStyle(ws,r,0,r,0,isT?TOTL:CELL);
+      axlStyle(ws,r,1,r,1,isT?TOT:RIGHT,NUM);
+      axlStyle(ws,r,2,r,3,isT?TOTL:CELL);
+      axlStyle(ws,r,4,r,5,isT?TOT:RIGHT,NUM);
+    }
+    [rCar,rBnk].forEach(function(rr){
+      axlMerge(ws,rr,0,rr,3); axlMerge(ws,rr,4,rr,5);
+      axlStyle(ws,rr,0,rr,3,{font:{sz:10,bold:(rr===rCar)},alignment:{vertical:'center'},border:AX_BD,fill:{fgColor:{rgb:rr===rCar?'FFF4E0':'F7F7F7'}}});
+      axlStyle(ws,rr,4,rr,5,{font:{sz:10,bold:(rr===rCar)},alignment:{horizontal:'right',vertical:'center'},border:AX_BD,fill:{fgColor:{rgb:rr===rCar?'FFF4E0':'F7F7F7'}}},NUM);
+    });
+    axlMerge(ws,rNot,0,rNot,5); axlStyle(ws,rNot,0,rNot,5,NOTE);
+    XLSX.utils.book_append_sheet(wb,ws,'공동체 재정 결산서');
+  })();
+
+  /* ───── 시트2: 공동체 순헌금현황 (다락방·순·월별) ───── */
+  (function(){
+    var O=auditOfferData(d), N=15;   // A다락방 B순 C~N 1~12월 O계
+    var aoa=[
+      ['','','','','','','','','','','','회계','총무','대표장로','담당목사'],
+      new Array(N).fill(''),
+      new Array(N).fill(''),
+      ['( 서누리 ) 공동체 '+yr+'년 순헌금 현황'].concat(new Array(N-1).fill('')),
+      new Array(N).fill(''),
+      new Array(N-1).fill('').concat(['(단위 : 원)']),
+      ['다락방별','순별','월별'].concat(new Array(N-4).fill('')).concat(['계']),
+      ['',''].concat(['1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월']).concat([''])
+    ];
+    var first=aoa.length, groupSpans=[];
+    O.groups.forEach(function(gr){
+      var start=aoa.length;
+      if(!gr.rows.length){ aoa.push([gr.g,'—'].concat(new Array(12).fill('')).concat([''])); }
+      else gr.rows.forEach(function(r,i){
+        aoa.push([ i===0?gr.g:'', r.s ].concat(r.months.map(function(v){return v||'';})).concat([r.total||'']));
+      });
+      groupSpans.push([start, aoa.length-1]);
+    });
+    var rTot=aoa.length;
+    aoa.push(['전체 합계',''].concat(O.colTot.map(function(v){return v||'';})).concat([O.grand||'']));
+    var ws=axlMake(aoa,N);
+    axlCols(ws,[11,9,11,11,11,11,11,11,11,11,11,11,11,11,13]);
+    ws['!rows']=[{hpt:16},{hpt:34}];
+    axlSign(ws,N,['회계','총무','대표장로','담당목사']);
+    axlMerge(ws,3,0,3,N-1); axlStyle(ws,3,0,3,N-1,TITLE);
+    axlStyle(ws,5,N-1,5,N-1,{font:{sz:9},alignment:{horizontal:'right'}});
+    axlMerge(ws,6,0,7,0); axlMerge(ws,6,1,7,1); axlMerge(ws,6,2,6,N-2); axlMerge(ws,6,N-1,7,N-1);
+    axlStyle(ws,6,0,7,N-1,HEAD);
+    for(var r=first;r<=rTot;r++){
+      var isT=(r===rTot);
+      axlStyle(ws,r,0,r,1,isT?TOTL:Object.assign({},CELL,{alignment:{horizontal:'center',vertical:'center'}}));
+      axlStyle(ws,r,2,r,N-1,isT?TOT:RIGHT,NUM);
+    }
+    axlMerge(ws,rTot,0,rTot,1);
+    groupSpans.forEach(function(sp){ if(sp[1]>sp[0]) axlMerge(ws,sp[0],0,sp[1],0); });
+    XLSX.utils.book_append_sheet(wb,ws,'공동체 순헌금현황');
+  })();
+
+  /* ───── 시트3: 공동체 현황 (작성용) ───── */
+  (function(){
+    var N=7, E='';
+    var aoa=[];
+    function row(){ var a=new Array(N).fill(E); for(var i=0;i<arguments.length;i+=2) a[arguments[i]]=arguments[i+1]; return a; }
+    aoa.push(row(4,'총무',5,'대표장로',6,'담당목사'));         // 1
+    aoa.push(row());                                           // 2 결재칸
+    aoa.push(row(0,'온누리교회 감사위원회 귀중'));              // 3
+    aoa.push(row(0,'( 서누리 ) 공동체 현황'));                  // 4
+    aoa.push(row());                                           // 5
+    aoa.push(row(0,'* 반드시 공동체 대표장로님, 담당목사님의 결재를 득하여 제출하여 주시기 바랍니다.')); // 6
+    aoa.push(row());                                           // 7
+    aoa.push(row(0,'1. 조직 현황'));                            // 8
+    aoa.push(row(6,'(단위 : 개수)'));                           // 9
+    aoa.push(row(0,'순',2,'다락방',4,'비고'));                   // 10
+    aoa.push(row());                                           // 11 입력
+    aoa.push(row());                                           // 12
+    aoa.push(row(0,'2. 성도 현황 (순별로 파악하여 다락방별로 합산하여 기재)')); // 13
+    aoa.push(row(6,'(단위 : 명)'));                             // 14
+    aoa.push(row(0,'번호',1,'다락방명',2,'다락방장',3,'제적인원수',4,'1회 이상 순예배 참석자 수',6,'비고')); // 15
+    aoa.push(row(4,'('+yr+'년 학기 중)'));                      // 16
+    for(var i=1;i<=8;i++) aoa.push(row(0,i));                   // 17~24
+    aoa.push(row(4,'(   )안의 숫자는 무명순 포함 인원'));        // 25
+    aoa.push(row());                                           // 26
+    aoa.push(row(0,'3. 권사, 안수집사 현황 (해외 이주나 지방 이사로 공동체를 섬길 수 없는 분은 제외)')); // 27
+    aoa.push(row(6,'(단위 : 명)'));                             // 28
+    aoa.push(row(0,'권사',2,'안수집사'));                        // 29
+    aoa.push(row(2,'남',4,'여',6,'계'));                         // 30
+    aoa.push(row());                                           // 31 입력
+    aoa.push(row());                                           // 32
+    aoa.push(row(0,'4. 장로 현황 (해외 이주나 지방 이사로 공동체를 섬길 수 없는 장로 제외)')); // 33
+    aoa.push(row(6,'(단위 : 명)'));                             // 34
+    aoa.push(row(0,'시무장로수',2,'사역(은퇴)장로수',4,'명예장로수',6,'계')); // 35
+    aoa.push(row());                                           // 36 입력
+    aoa.push(row());                                           // 37
+    aoa.push(row(0,'5. 담당목사 현황'));                         // 38
+    aoa.push(row());                                           // 39
+    aoa.push(row(0,'성명',2,'부임일',4,'재임기간',6,'비고'));     // 40
+    aoa.push(row());                                           // 41 입력
+    aoa.push(row());                                           // 42
+    aoa.push(row(0,' 작성자 소속 :            공동체 / 직책 : 총무 / 성명 :              / 연락처 :')); // 43
+    var ws=axlMake(aoa,N);
+    axlCols(ws,[13,13,13,13,13,13,13]);
+    ws['!rows']=[{hpt:16},{hpt:34}];
+    axlSign(ws,N,['총무','대표장로','담당목사']);
+    axlMerge(ws,2,0,2,2);
+    axlMerge(ws,3,0,3,N-1); axlStyle(ws,3,0,3,N-1,TITLE);
+    axlStyle(ws,5,0,5,0,NOTE);
+    [7,12,26,32,37].forEach(function(r){ axlStyle(ws,r,0,r,0,{font:{sz:11,bold:true}}); });
+    [8,13,27,33].forEach(function(r){ axlStyle(ws,r,N-1,r,N-1,{font:{sz:9},alignment:{horizontal:'right'}}); });
+    // 1. 조직 현황 (10~11행)
+    [9,10].forEach(function(r){ axlMerge(ws,r,0,r,1); axlMerge(ws,r,2,r,3); axlMerge(ws,r,4,r,6); });
+    axlStyle(ws,9,0,9,6,HEAD); axlStyle(ws,10,0,10,6,CELL);
+    // 2. 성도 현황 (15~25행)
+    axlMerge(ws,14,0,15,0); axlMerge(ws,14,1,15,1); axlMerge(ws,14,2,15,2); axlMerge(ws,14,3,15,3);
+    axlMerge(ws,14,4,14,5); axlMerge(ws,15,4,15,5); axlMerge(ws,14,6,15,6);
+    axlStyle(ws,14,0,15,6,HEAD);
+    for(var r2=16;r2<=23;r2++){ axlMerge(ws,r2,4,r2,5); axlStyle(ws,r2,0,r2,6,CELL); }
+    axlMerge(ws,24,4,24,6); axlStyle(ws,24,4,24,6,NOTE);
+    // 3. 권사·안수집사 (29~31행)
+    axlMerge(ws,28,0,29,1); axlMerge(ws,28,2,28,6);
+    axlMerge(ws,29,2,29,3); axlMerge(ws,29,4,29,5);
+    axlStyle(ws,28,0,29,6,HEAD);
+    axlMerge(ws,30,0,30,1); axlMerge(ws,30,2,30,3); axlMerge(ws,30,4,30,5);
+    axlStyle(ws,30,0,30,6,CELL);
+    // 4. 장로 현황 (35~36행)
+    [34,35].forEach(function(r){ axlMerge(ws,r,0,r,1); axlMerge(ws,r,2,r,3); axlMerge(ws,r,4,r,5); });
+    axlStyle(ws,34,0,34,6,HEAD); axlStyle(ws,35,0,35,6,CELL);
+    // 5. 담당목사 (40~41행)
+    [39,40].forEach(function(r){ axlMerge(ws,r,0,r,1); axlMerge(ws,r,2,r,3); axlMerge(ws,r,4,r,5); });
+    axlStyle(ws,39,0,39,6,HEAD); axlStyle(ws,40,0,40,6,CELL);
+    axlMerge(ws,42,0,42,N-1); axlStyle(ws,42,0,42,N-1,{font:{sz:10}});
+    XLSX.utils.book_append_sheet(wb,ws,'공동체 현황');
+  })();
+
+  /* ───── 시트4: 공동체 운영위원회 회의록 (작성용) ───── */
+  (function(){
+    var N=8;
+    function row(){ var a=new Array(N).fill(''); for(var i=0;i<arguments.length;i+=2) a[arguments[i]]=arguments[i+1]; return a; }
+    var aoa=[
+      row(5,'총무',6,'대표장로',7,'담당목사'),
+      row(), row(0,'* 운영위원회 회의록은 공동체 실정에 따라 실시하되 필히 결재를 득하여야 합니다.'),
+      row(0, yr+'년      월       ( 서누리 ) 공동체 운영위원회 회의록'),
+      row(), row(0,'1. 일   시 :'), row(), row(0,'2. 장   소 :'),
+      row(), row(0,'3. 참석자 : '), row(), row(0,'4. 안   건 :')
+    ];
+    for(var i=0;i<12;i++) aoa.push(row());
+    var ws=axlMake(aoa,N);
+    axlCols(ws,[12,12,12,12,12,12,12,12]);
+    ws['!rows']=[{hpt:16},{hpt:34}];
+    axlSign(ws,N,['총무','대표장로','담당목사']);
+    axlStyle(ws,2,0,2,0,NOTE);
+    axlMerge(ws,3,0,3,N-1); axlStyle(ws,3,0,3,N-1,TITLE);
+    [5,7,9,11].forEach(function(r){ axlStyle(ws,r,0,r,0,{font:{sz:11,bold:true}}); });
+    XLSX.utils.book_append_sheet(wb,ws,'공동체 운영위원회 회의록');
+  })();
+
+  /* ───── 시트5: 공동체 사역 현황 (작성용) ───── */
+  (function(){
+    var N=8;
+    function row(){ var a=new Array(N).fill(''); for(var i=0;i<arguments.length;i+=2) a[arguments[i]]=arguments[i+1]; return a; }
+    var aoa=[
+      row(5,'총무',6,'대표장로',7,'담당목사'),
+      row(), row(),
+      row(0, yr+'년 ( 서누리 ) 공동체 사역현황'),
+      row(),
+      row(0,'* 사역 현황은 월별 혹은 내용별로 실시한 사역을 기록하되 필히 결재를 득하여야 합니다.'),
+      row(0,'* 사역 내용, 사역장소, 참석인원, 소요비용, 특이사항을 자유롭게 정리 기록하시면 됩니다.'),
+      row(),
+      row(0,'월',1,'사역 내용',4,'사역장소',5,'참석인원',6,'소요비용',7,'특이사항')
+    ];
+    for(var i=0;i<14;i++) aoa.push(row());
+    var ws=axlMake(aoa,N);
+    axlCols(ws,[7,14,14,14,14,10,12,16]);
+    ws['!rows']=[{hpt:16},{hpt:34}];
+    axlSign(ws,N,['총무','대표장로','담당목사']);
+    axlMerge(ws,3,0,3,N-1); axlStyle(ws,3,0,3,N-1,TITLE);
+    axlStyle(ws,5,0,6,0,NOTE);
+    axlMerge(ws,8,1,8,3); axlStyle(ws,8,0,8,N-1,HEAD);
+    for(var r=9;r<=22;r++){ axlMerge(ws,r,1,r,3); axlStyle(ws,r,0,r,N-1,CELL); }
+    XLSX.utils.book_append_sheet(wb,ws,'공동체 사역 현황');
+  })();
+
+  XLSX.writeFile(wb, '서누리공동체_'+yr+'년도_감사제출자료.xlsx');
 }
 /* ── 감사자료 인쇄 (가로) ── */
 function auditPrint(){
